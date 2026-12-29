@@ -1,4 +1,5 @@
 /target/
+/.tools/
 .lake/
 .DS_Store
 *.swp

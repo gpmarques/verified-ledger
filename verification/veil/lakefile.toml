@@ -6,6 +6,12 @@ name = "veil"
 git = "https://github.com/verse-lab/veil.git"
 rev = "d618dab314bf67d96f78e1ef226e9b2eb45f9080"
 
+[[require]]
+name = "aeneas"
+git = "https://github.com/AeneasVerif/aeneas.git"
+subDir = "backends/lean"
+rev = "e70d34ee2348bcac07f69e6ae5b0c874781d2965"
+
 [[lean_lib]]
 name = "Ledger"
-globs = ["Ledger.Protocol"]
+globs = ["Ledger.+"]
