@@ -3,8 +3,12 @@ name = "ledger-client"
 version = "0.1.0"
 edition.workspace = true
 
+[features]
+shuttle = []
+
 [dependencies]
 ledger-core = { path = "../ledger-core" }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt"] }
+shuttle = "0.9.12"
+tokio = { version = "1", features = ["rt"] }

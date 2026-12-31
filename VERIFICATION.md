@@ -6,16 +6,16 @@ The `Assumptions` column maps each row to the assumptions in [SPEC.md](SPEC.md):
 
 | Requirement | Assumptions | Unit/Prop Tests | Veil BFS | cvc5 Invariant | Aeneas/Lean | Turmoil DST + Monitor | Shuttle | Status |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| P1 | A1, S1, S2 | `reject_overdraft`, `reject_balance_and_version_overflow`, `returns_rejected_without_writing` (one client, one attempt), `prop_plan_preserves_invariants` (256 cases), `prop_random_sequence_matches_reference` (256 sequences of up to 64 calls) | `noWrap` ([BFS instance](#veil-evidence)) | `noWrap` ([Lean proof](#veil-evidence)) | — | — | — | Model-checked and proved (abstract model) |
-| P2 | A1, S1, S2 | `deposit_and_withdraw_happy_path`, `prop_plan_preserves_invariants` (256 cases), `prop_random_sequence_matches_reference` (256 sequences of up to 64 calls), `retries_after_cas_conflict_and_succeeds` (one client, two attempts, one scripted competing write) | `oneVersionPerCommit` ([BFS instance](#veil-evidence)) | `oneVersionPerCommit`, `readNotAhead` ([Lean proof](#veil-evidence)) | — | — | — | Model-checked and proved (abstract model) |
-| P3 | A1, A3, S1, S2 | `deduplicate_existing_op_id`, `prop_random_sequence_matches_reference` (256 sequences of up to 64 calls), `deduplicates_after_timeout_with_committed_write` and `returns_retries_exhausted_and_recovers_on_same_op_id` (single-client scripts, two attempts per call at most) | `exactBalance`, assertions in `recordCommit` and `alreadyApplied` ([BFS instance](#veil-evidence)) | `exactBalance`, `currentSnapshot`, `appliedStaysVisible`, and `doesNotThrow` for both commit actions and `alreadyApplied` ([Lean proof](#veil-evidence)) | — | — | — | Model-checked and proved (abstract model) |
-| P4 | A1, A2, A3, S1, S2 | `reject_zero_amount`, `config_rejects_zero_retries`, `retries_after_cas_conflict_and_succeeds`, `deduplicates_after_timeout_with_committed_write`, `retries_after_timeout_before_commit_and_succeeds`, `returns_retries_exhausted_and_recovers_on_same_op_id` (single-client fault scripts, two attempts per call at most) | — | — | — | — | — | Tested |
+| P1 | A1, S1, S2 | `reject_overdraft`, `reject_balance_and_version_overflow`, `returns_rejected_without_writing` (one client, one attempt), `prop_plan_preserves_invariants` (256 cases), `prop_random_sequence_matches_reference` (256 sequences of up to 64 calls) | `noWrap` ([BFS instance](#veil-evidence)) | `noWrap` ([Lean proof](#veil-evidence)) | — | [32 seeds](#turmoil-and-monitor-evidence): `noWrap`, zero amount, overdraft, and deposit overflow | [256 schedules](#shuttle-evidence): balance bounds and overdraft rejection | Proved in the model. Tested in Rust. |
+| P2 | A1, S1, S2 | `deposit_and_withdraw_happy_path`, `prop_plan_preserves_invariants` (256 cases), `prop_random_sequence_matches_reference` (256 sequences of up to 64 calls), `retries_after_cas_conflict_and_succeeds` (one client, two attempts, one scripted competing write) | `oneVersionPerCommit` ([BFS instance](#veil-evidence)) | `oneVersionPerCommit`, `readNotAhead` ([Lean proof](#veil-evidence)) | — | [32 seeds](#turmoil-and-monitor-evidence): `oneVersionPerCommit` and exact versions | [256 schedules](#shuttle-evidence): consecutive commit versions and nondecreasing versions within each thread | Proved in the model. Tested in Rust. |
+| P3 | A1, A3, S1, S2 | `deduplicate_existing_op_id`, `prop_random_sequence_matches_reference` (256 sequences of up to 64 calls), `deduplicates_after_timeout_with_committed_write` and `returns_retries_exhausted_and_recovers_on_same_op_id` (single-client scripts, two attempts per call at most) | `exactBalance`, assertions in `recordCommit` and `alreadyApplied` ([BFS instance](#veil-evidence)) | `exactBalance`, `currentSnapshot`, `appliedStaysVisible`, and `doesNotThrow` for both commit actions and `alreadyApplied` ([Lean proof](#veil-evidence)) | — | [32 seeds](#turmoil-and-monitor-evidence): `exactBalance`, no double commit, and same-ID retries | [256 schedules](#shuttle-evidence): one commit per ID and final same-ID reads | Proved in the model. Tested in Rust. |
+| P4 | A1, A2, A3, S1, S2 | `reject_zero_amount`, `config_rejects_zero_retries`, `retries_after_cas_conflict_and_succeeds`, `deduplicates_after_timeout_with_committed_write`, `retries_after_timeout_before_commit_and_succeeds`, `returns_retries_exhausted_and_recovers_on_same_op_id` (single-client fault scripts, two attempts per call at most) | — | — | — | [32 seeds](#turmoil-and-monitor-evidence): bounded recovery examples only | — | Examples tested. Liveness remains open. |
 | P5 | A1, A3, S1, S2 | — | — | — | — | — | — | Not covered |
 | Core no-panic | [Vector capacity and allocation](#core-evidence) | Five planner examples named above, `prop_plan_preserves_invariants` (256 cases with up to 16 stored IDs), `prop_random_sequence_matches_reference` (256 sequences of up to 64 calls across eight IDs) | — | — | `Ledger.Core.plan_spec` ([Lean proof](#core-evidence)) | — | — | Proved for the extracted planner |
 | Core refines Veil | [Current snapshot and planner bounds](#core-evidence) | — | — | — | `Ledger.Core.plan_refines` ([Lean proof](#core-evidence)) | — | — | Proved for one planner call |
-| Multi-threaded client safety | A1, A3, S1, S2 | — | — | — | — | — | — | Not covered |
+| Multi-threaded client safety | A1, A3, S1, S2 | — | — | — | — | Four simulated client nodes, not OS threads | [`shared_client_preserves_ledger_under_shuttle`](#shuttle-evidence), 256 schedules | Tested with the instrumented in-memory store |
 | Async cancellation safety ([P5](SPEC.md)) | A1, A3, S1, S2 | — | — | — | — | — | — | Not covered |
-| Non-vacuity / Witness rules | A1, A2, A3, S1, S2 | — | — | Six satisfiable traces and the rejected `versionNeverIncreases` claim ([trace bounds](#veil-evidence)) | — | — | — | Verified (Veil) |
+| Non-vacuity / Witness rules | A1, A2, A3, S1, S2 | — | — | Six satisfiable traces and the rejected `versionNeverIncreases` claim ([trace bounds](#veil-evidence)) | — | [`seeded_tcp_traces_pass_veil_monitor`](#turmoil-and-monitor-evidence): all forced paths on all 32 seeds, one exact replay, two traces rejected | — | Tested in the model and monitor |
 | Mutation testing | A1, A2, A3, S1, S2 | — | — | — | — | — | — | Not covered |
 
 ## Veil evidence
@@ -58,12 +58,46 @@ scripts/extract-lean.sh --check
 
 If you change the Rust planner, run `scripts/extract-lean.sh` to regenerate the Lean file. Then run `scripts/extract-lean.sh --check` and the Lake build above.
 
+## Turmoil and monitor evidence
+
+[`dst::seeded_tcp_traces_pass_veil_monitor`](crates/ledger-sim/src/dst.rs) runs 32 seeds (`0..32`) and replays seed `0` to compare the trace byte for byte. Each run uses four client nodes and one store node. Each run has nine operation IDs and at most three attempts per call. Simulated TCP uses seeded message delays from 1 to 4 ms and seeded node order. The RPC deadline is 50 ms. The simulation limit is two seconds of simulated time per run.
+
+The test requires these paths on every seed:
+
+- Deposit and withdrawal commits.
+- Rejection of a zero amount, an overdraft, and a deposit that exceeds `u64::MAX`.
+- A CAS conflict between different IDs, then a new read and a commit.
+- A commit with a lost reply, then a same-ID retry that returns `AlreadyApplied`.
+- A timed-out CAS that reaches the atomic write after a same-ID retry reads. The late write commits. The retry conflicts, reads again, and returns `AlreadyApplied`.
+- A dropped CAS request before the atomic write, then a retry that commits.
+- A commit with a lost reply that uses the full attempt budget. The call returns `RetriesExhausted`. The caller retries with the same ID and gets `AlreadyApplied`.
+
+The TCP store injects the forced drops and stalls at the RPC boundary. A drop counts only if the server drops that attempt and the client times out. The two race gates fix the order of the competing CAS operations. The seed varies the winner of the distinct-ID race, message timing, and some amounts.
+
+Rust checks each committed record and the final ordered ID list. It checks the balance and version that `Applied` returns against the commit snapshot. It checks the values that `AlreadyApplied` returns against the read snapshot.
+
+The test builds `ledger-monitor` with `lake build ledger-monitor`. It sends each trace to `.lake/build/bin/ledger-monitor` in `verification/veil` and requires `LEGAL` and exit `0`. [`Ledger.Monitor`](verification/veil/Ledger/Monitor.lean) runs the executable initializer and actions that `Ledger.Protocol` generates. It uses the original guards and assertions, including `¬ applied id` on a commit. It evaluates all six `Ledger.Invariants` after each step and compares the observed balance, version, and ID set on reads, CAS results, and the final record. The model uses `u64::MAX` as its limit and supports 27 attempt slots and nine IDs in this executable. Two deliberately illegal traces regress the version or try to commit the same ID twice. Both must print `REJECTED` and exit `1`.
+
+`cargo test --workspace --locked` runs this test. Put `lake` and the Lean toolchain pinned in [`lean-toolchain`](verification/veil/lean-toolchain) on `PATH`. Lake manages cvc5 as a native dependency. You do not need a standalone `cvc5` binary on `PATH`. The test fails if it cannot build or run the monitor.
+
+## Shuttle evidence
+
+[`shuttle_test::shared_client_preserves_ledger_under_shuttle`](crates/ledger-client/src/shuttle_test.rs) runs 256 random schedules using default seed `0` (overridable via `SHUTTLE_RANDOM_SEED`), with an eight-attempt cap per call, and makes sure that all 256 complete. Three threads share one `Arc<LedgerClient<InMemoryStore>>`. Each thread makes three calls. Together they issue deposits, withdrawals, an overdraft, and overlapping repeats of two IDs. The test checks the balance after each reported commit, the version sequence, and that each of the four valid IDs commits once. After the threads finish, the test retries all four IDs. Each retry must return `AlreadyApplied` with the same final balance and version.
+
+The `shuttle` feature swaps the store's lock for `shuttle::sync::Mutex` only in `ledger-client` unit tests. The public library always uses `std::sync::Mutex` and depends only on `ledger-core`. Run these commands from the repository root with the same `PATH` as above:
+
+```sh
+cargo test -p ledger-client --features shuttle --locked --lib shuttle_test::shared_client_preserves_ledger_under_shuttle -- --exact --nocapture
+cargo clippy --workspace --all-targets --locked --all-features -- -D warnings
+```
+
 ## What is not covered?
 
-- The refinement covers the pure planner, not Rust's asynchronous client or the store. It does not prove that the Rust client implements Veil's retry, timeout, or compare-and-set behavior.
-- Veil omits retry budgets, read timeouts (which have no store effect), and cancellation. It does not prove eventual completion (P4) or cancellation safety (P5).
-- The planner proof does not model allocator failures, vector capacity in bytes, or resource exhaustion. Veil does not distinguish the Rust rejection reasons.
-- The Rust fault scripts run one client at a time. They do not test concurrent schedules or late commits. Turmoil, the outcome monitor, Shuttle, and mutation testing remain open.
+- The refinement covers the pure planner. It does not prove that the Rust client implements Veil's retry, timeout, or compare-and-set behavior.
+- Turmoil covers a fixed topology and forced RPC faults. It does not cover arbitrary packet loss, crashes, external stores, or all schedules. The monitor checks only the recorded model actions, not every TCP event or the client's attempt budget.
+- Shuttle samples schedules of an in-memory store. It does not test sockets or a networked store. Neither suite reaches version overflow. The existing planner tests exercise that case.
+- Veil omits retry budgets, read timeouts, and cancellation. Systematic cancellation at every `await` (P5), liveness under recovery (P4), and full mutation testing remain Step 6 work.
+- The planner proof does not model allocation failures, vector capacity in bytes, or resource exhaustion. Veil does not distinguish the Rust rejection reasons.
 
 ## Trusted Computing Base (TCB)
 
@@ -73,5 +107,5 @@ The TCB is what we rely on for the results to mean what we claim. As we add tool
 - Veil uses Lean `v4.36.0` and Veil commit `d618dab314bf67d96f78e1ef226e9b2eb45f9080`. The BFS result relies on Veil's executable model, state fingerprints, and Lean's interpreter. The symbolic traces rely on Veil's encoding and cvc5 `1.3.2` for satisfiability.
 - For induction, `veil.smt.trust` is `false`. Lean reconstructs the cvc5 proofs and checks them in its kernel. Veil also proves that actions preserve fields they do not change. The 56 generated theorems depend only on Lean's standard `propext`, `Classical.choice`, and `Quot.sound`. The result still depends on the model expressing the intended store and client rules.
 - The core proofs rely on the accuracy of Charon's Rust extraction, Aeneas's Lean translation, and Aeneas's Rust standard library models. The pins are Charon `bea3fcc27f625ee05ffe2a1acd1d761e8d2f32b9` with Rust `nightly-2026-11-25`, and Aeneas `e70d34ee2348bcac07f69e6ae5b0c874781d2965` with Lean `v4.36.0`.
-- Later client checks will rely on the Turmoil simulator, the monitor, and the Shuttle schedule runner.
+- The simulation relies on Turmoil `0.6.6`, the test TCP store, and the trace recorder. The monitor relies on Veil's executable definitions, Lean's compiler, and the parser that maps trace lines to action labels. Shuttle `0.9.12` explores schedules through the instrumented lock and thread operations.
 - All results depend on the scope of the check. The store rules in the specification are assumptions until there is evidence that a store meets them.

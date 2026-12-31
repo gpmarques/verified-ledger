@@ -1,5 +1,5 @@
 name = "ledger-veil"
-defaultTargets = ["Ledger"]
+defaultTargets = ["Ledger", "ledger-monitor"]
 
 [[require]]
 name = "veil"
@@ -15,3 +15,7 @@ rev = "e70d34ee2348bcac07f69e6ae5b0c874781d2965"
 [[lean_lib]]
 name = "Ledger"
 globs = ["Ledger.+"]
+
+[[lean_exe]]
+name = "ledger-monitor"
+root = "Ledger.Monitor"

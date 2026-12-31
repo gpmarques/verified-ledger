@@ -1,8 +1,12 @@
 #![forbid(unsafe_code)]
 
 use ledger_core::{plan, AccountRecord, Decision, Op, RejectReason};
+#[cfg(all(test, feature = "shuttle"))]
+use shuttle::sync::Mutex;
 use std::future::Future;
-use std::sync::{Mutex, PoisonError};
+#[cfg(not(all(test, feature = "shuttle")))]
+use std::sync::Mutex;
+use std::sync::PoisonError;
 
 #[derive(Debug)]
 pub struct Config {
@@ -134,5 +138,7 @@ impl<S: LedgerStore> LedgerClient<S> {
     }
 }
 
+#[cfg(all(test, feature = "shuttle"))]
+mod shuttle_test;
 #[cfg(test)]
 mod tests;

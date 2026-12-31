@@ -1,0 +1,12 @@
+[package]
+name = "ledger-sim"
+version = "0.1.0"
+edition.workspace = true
+publish = false
+
+[dev-dependencies]
+ledger-client = { path = "../ledger-client" }
+ledger-core = { path = "../ledger-core" }
+rand = { version = "0.8", features = ["small_rng"] }
+tokio = { version = "1", features = ["io-util", "macros", "rt", "sync", "time"] }
+turmoil = "0.6.6"
