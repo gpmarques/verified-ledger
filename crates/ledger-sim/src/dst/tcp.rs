@@ -5,6 +5,7 @@ use ledger_client::{
 use ledger_core::{AccountRecord, Op};
 use std::collections::HashSet;
 use std::fmt::{self, Write};
+use std::future::pending;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -16,7 +17,7 @@ use turmoil::net::{TcpListener, TcpStream};
 
 pub(super) const SLOTS: usize = 3;
 const ADDRESS: (&str, u16) = ("store", 9000);
-const TIMEOUT: Duration = Duration::from_millis(50);
+pub(super) const TIMEOUT: Duration = Duration::from_millis(50);
 
 pub(super) fn snapshot(record: &AccountRecord) -> String {
     let mut line = format!("{} {}", record.balance, record.version);
@@ -51,6 +52,9 @@ pub(super) struct Node {
     pub record: Mutex<AccountRecord>,
     pub trace: Mutex<Vec<Event>>,
     pub ops: [Op; 9],
+    pub stall_get: Option<usize>,
+    pub stalled: Notify,
+    pub requests: AtomicUsize,
     dropped_slots: Mutex<HashSet<usize>>,
     race: Race,
 }
@@ -61,12 +65,15 @@ impl Node {
             record: Mutex::new(AccountRecord::new(initial)),
             trace: Mutex::default(),
             ops,
+            stall_get: None,
+            stalled: Notify::new(),
+            requests: AtomicUsize::new(0),
             dropped_slots: Mutex::default(),
             race: Race::default(),
         }
     }
 
-    fn event(&self, slot: usize, tag: &'static str, fields: impl fmt::Display) {
+    pub(super) fn event(&self, slot: usize, tag: &'static str, fields: impl fmt::Display) {
         self.trace.lock().unwrap().push(Event {
             slot,
             tag,
@@ -93,11 +100,18 @@ impl Node {
         let mut wire = BufReader::new(stream);
         let mut line = String::new();
         wire.read_line(&mut line).await?;
+        self.requests.fetch_add(1, Relaxed);
         let mut words = line.split_whitespace();
         let request = words.next().unwrap();
         let slot = words.next().unwrap().parse::<usize>().unwrap();
         let reply = match request {
             "get" => {
+                if self.stall_get == Some(slot) {
+                    // Stop before the read linearizes, so the monitor sees no read.
+                    self.stalled.notify_one();
+                    sleep(TIMEOUT * 2).await;
+                    return Ok(());
+                }
                 let record = self.record.lock().unwrap();
                 let id = words.next().unwrap().parse::<usize>().unwrap();
                 assert_eq!(id, slot / SLOTS);
@@ -111,26 +125,39 @@ impl Node {
                 let next = read_record(words);
                 match fault {
                     // Discard the RPC before it reaches the atomic compare-and-set.
-                    "drop" => {
-                        assert!(self.dropped_slots.lock().unwrap().insert(slot));
+                    "drop" | "cancel-drop" => {
+                        if fault == "drop" {
+                            assert!(self.dropped_slots.lock().unwrap().insert(slot));
+                        } else {
+                            self.event(slot, "drop", "");
+                            self.stalled.notify_one();
+                        }
                         sleep(TIMEOUT * 2).await;
                         return Ok(());
                     }
-                    // In both races, wait until both contenders have sent their CAS.
-                    "win" | "late" => self.race.contender_arrived.notified().await,
+                    // Wait until both contenders have sent their CAS.
+                    "win" | "late" | "cancel-late" => {
+                        if fault == "cancel-late" {
+                            self.stalled.notify_one();
+                        }
+                        self.race.contender_arrived.notified().await;
+                    }
                     "lose" | "overlap" => {
                         self.race.contender_arrived.notify_one();
                         self.race.winner_finished.notified().await;
                     }
-                    "normal" | "lost" => (),
+                    "normal" | "lost" | "cancel-lost" => (),
                     _ => panic!("unknown fault {fault}"),
                 }
-                let lost = matches!(fault, "lost" | "late");
+                let lost = matches!(fault, "lost" | "late" | "cancel-lost" | "cancel-late");
                 let tag = self.cas(slot, expected, next, lost);
-                if matches!(fault, "win" | "late") {
+                if matches!(fault, "win" | "late" | "cancel-late") {
                     self.race.winner_finished.notify_one();
                 }
                 if lost {
+                    if fault == "cancel-lost" {
+                        self.stalled.notify_one();
+                    }
                     // Keep TCP open long enough for the caller's deadline to fire.
                     sleep(TIMEOUT * 2).await;
                     return Ok(());
@@ -174,7 +201,7 @@ impl Node {
 
 struct TcpStore<'a> {
     node: &'a Node,
-    id: usize,
+    fault_id: usize,
     slot: &'a AtomicUsize,
     faults: &'a [&'static str],
 }
@@ -200,8 +227,7 @@ impl TcpStore<'_> {
 impl LedgerStore for TcpStore<'_> {
     async fn get(&self) -> Result<AccountRecord, StoreError> {
         let slot = self.slot.fetch_add(1, Relaxed);
-        assert_eq!(slot / SLOTS, self.id);
-        let reply = self.rpc(format!("get {slot} {}\n", self.id)).await?;
+        let reply = self.rpc(format!("get {slot} {}\n", slot / SLOTS)).await?;
         Ok(read_record(reply.split_whitespace()))
     }
 
@@ -211,7 +237,15 @@ impl LedgerStore for TcpStore<'_> {
         next: AccountRecord,
     ) -> Result<CasResult, StoreError> {
         let slot = self.slot.load(Relaxed) - 1;
-        let fault = self.faults.get(slot % SLOTS).copied().unwrap_or("normal");
+        let fault = if slot / SLOTS == self.fault_id {
+            self.faults.get(slot % SLOTS).copied().unwrap_or("normal")
+        } else {
+            "normal"
+        };
+        if fault == "cancel-before-send" {
+            self.node.stalled.notify_one();
+            return pending().await;
+        }
         let reply = self
             .rpc(format!(
                 "cas {slot} {expected_version} {fault} {}\n",
@@ -249,18 +283,38 @@ pub(super) async fn apply(
     faults: &[&'static str],
 ) -> Result<ApplyOutcome, ClientError> {
     let slot = AtomicUsize::new(id * SLOTS + start);
-    let client = LedgerClient::new(
+    let client = client(node, id, &slot, attempts, faults);
+    observe_apply(node, &client, &slot, id).await
+}
+
+pub(super) fn client<'a>(
+    node: &'a Node,
+    fault_id: usize,
+    slot: &'a AtomicUsize,
+    attempts: usize,
+    faults: &'a [&'static str],
+) -> LedgerClient<impl LedgerStore + 'a> {
+    LedgerClient::new(
         TcpStore {
             node,
-            id,
-            slot: &slot,
+            fault_id,
+            slot,
             faults,
         },
         Config::new(attempts).unwrap(),
-    );
+    )
+}
+
+pub(super) async fn observe_apply(
+    node: &Node,
+    client: &LedgerClient<impl LedgerStore>,
+    slot: &AtomicUsize,
+    id: usize,
+) -> Result<ApplyOutcome, ClientError> {
     let result = client.apply(id as u64, node.ops[id]).await;
     let slot = slot.load(Relaxed) - 1;
-    let check_snapshot = |tag, reported| {
+    assert_eq!(slot / SLOTS, id, "call exceeded its monitored slots");
+    let check_snapshot = |tag, reported, message| {
         let events = node.trace.lock().unwrap();
         let event = events
             .iter()
@@ -270,19 +324,27 @@ pub(super) async fn apply(
         assert_eq!(
             reported,
             (record.balance, record.version),
-            "{tag} snapshot for slot {slot}"
+            "{message} for slot {slot}"
         );
     };
     match result {
         Ok(ApplyOutcome::Applied {
             new_balance,
             version,
-        }) => check_snapshot("commit", (new_balance, version)),
+        }) => check_snapshot(
+            "commit",
+            (new_balance, version),
+            "Applied must return the commit snapshot",
+        ),
         Ok(ApplyOutcome::AlreadyApplied {
             current_balance,
             version,
         }) => {
-            check_snapshot("read", (current_balance, version));
+            check_snapshot(
+                "read",
+                (current_balance, version),
+                "AlreadyApplied must return the read snapshot",
+            );
             node.event(slot, "already", "");
         }
         Ok(ApplyOutcome::Rejected(_)) => node.event(slot, "reject", ""),

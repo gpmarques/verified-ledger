@@ -1,6 +1,9 @@
 use super::*;
 use std::collections::VecDeque;
+use std::future::pending;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::task::{Context, Poll, Waker};
 
 fn run<F: Future<Output = ()>>(body: impl Fn() -> F + Send + Sync + 'static) {
     #[cfg(feature = "shuttle")]
@@ -12,7 +15,7 @@ fn run<F: Future<Output = ()>>(body: impl Fn() -> F + Send + Sync + 'static) {
         .block_on(body());
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 enum Step {
     Get,
     GetTimeout,
@@ -20,11 +23,17 @@ enum Step {
     Conflict,
     TimeoutBeforeCommit,
     TimeoutAfterCommit,
+    PendingGet,
+    PendingBeforeSend,
+    PendingBeforeCommit,
+    PendingAfterCommit,
 }
 
 struct ScriptedStore {
     store: InMemoryStore,
     steps: Mutex<VecDeque<Step>>,
+    reads: AtomicUsize,
+    cas_sent: AtomicUsize,
 }
 
 impl ScriptedStore {
@@ -32,8 +41,17 @@ impl ScriptedStore {
         let store = Self {
             store: InMemoryStore::new(10),
             steps: Mutex::new(steps.into_iter().collect()),
+            reads: AtomicUsize::new(0),
+            cas_sent: AtomicUsize::new(0),
         };
         LedgerClient::new(store, Config::new(attempts).unwrap())
+    }
+
+    fn requests(&self) -> (usize, usize) {
+        (
+            self.reads.load(Ordering::Relaxed),
+            self.cas_sent.load(Ordering::Relaxed),
+        )
     }
 
     fn step(&self) -> Step {
@@ -58,9 +76,11 @@ impl ScriptedStore {
 
 impl LedgerStore for ScriptedStore {
     async fn get(&self) -> Result<AccountRecord, StoreError> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
         match self.step() {
             Step::Get => self.store.get().await,
             Step::GetTimeout => Err(StoreError::Timeout),
+            Step::PendingGet => pending().await,
             step => panic!("expected get, got {step:?}"),
         }
     }
@@ -70,7 +90,12 @@ impl LedgerStore for ScriptedStore {
         expected_version: u64,
         next: AccountRecord,
     ) -> Result<CasResult, StoreError> {
-        match self.step() {
+        let step = self.step();
+        if matches!(step, Step::PendingBeforeSend) {
+            return pending().await;
+        }
+        self.cas_sent.fetch_add(1, Ordering::Relaxed);
+        match step {
             Step::Cas => self.store.cas(expected_version, next).await,
             Step::Conflict => {
                 let record = self.store.get().await?;
@@ -84,12 +109,16 @@ impl LedgerStore for ScriptedStore {
                 self.store.cas(expected_version, next).await
             }
             Step::TimeoutBeforeCommit => Err(StoreError::Timeout),
-            Step::TimeoutAfterCommit => {
+            Step::PendingBeforeCommit => pending().await,
+            step @ (Step::TimeoutAfterCommit | Step::PendingAfterCommit) => {
                 assert_eq!(
                     self.store.cas(expected_version, next).await?,
                     CasResult::Applied
                 );
-                Err(StoreError::Timeout)
+                match step {
+                    Step::TimeoutAfterCommit => Err(StoreError::Timeout),
+                    _ => pending().await,
+                }
             }
             step => panic!("expected cas, got {step:?}"),
         }
@@ -168,6 +197,85 @@ fn returns_retries_exhausted_and_recovers_on_same_op_id() {
             })
         );
         client.store.assert_record(13, &[1]).await;
+    });
+}
+
+#[test]
+fn drop_apply_at_each_await_and_recover() {
+    run(|| async {
+        use Step::*;
+        let cases = [
+            ([].as_slice(), (0, 0), 10, [].as_slice()),
+            ([PendingGet].as_slice(), (1, 0), 10, &[]),
+            (&[Get, PendingBeforeSend], (1, 0), 10, &[]),
+            (&[Get, PendingBeforeCommit], (1, 1), 10, &[]),
+            (&[Get, PendingAfterCommit], (1, 1), 13, &[1]),
+            (&[Get, TimeoutBeforeCommit, PendingGet], (2, 1), 10, &[]),
+            (
+                &[Get, Conflict, Get, PendingBeforeCommit],
+                (2, 2),
+                11,
+                &[99],
+            ),
+        ];
+        for (steps, (reads, cas_sent), balance, ids) in cases {
+            let client = ScriptedStore::client(steps.iter().copied(), 2);
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut attempt = Box::pin(client.apply(1, Op::Deposit(3)));
+            if !steps.is_empty() {
+                assert_eq!(attempt.as_mut().poll(&mut cx), Poll::Pending);
+            }
+            assert_eq!(client.store.requests(), (reads, cas_sent));
+            client.store.assert_record(balance, ids).await;
+            drop(attempt);
+            client.store.assert_record(balance, ids).await;
+            assert_eq!(
+                client.store.requests(),
+                (reads, cas_sent),
+                "drop issued a new request"
+            );
+
+            client.store.steps.lock().unwrap().extend([Get, Cas]);
+            let version = ids.len() as u64 + 1;
+            assert_eq!(
+                std::pin::pin!(client.apply(2, Op::Deposit(5))).poll(&mut cx),
+                Poll::Ready(Ok(ApplyOutcome::Applied {
+                    new_balance: balance + 5,
+                    version,
+                }))
+            );
+            let mut final_ids = ids.to_vec();
+            final_ids.push(2);
+            client.store.assert_record(balance + 5, &final_ids).await;
+
+            let retry = if ids.contains(&1) {
+                client.store.steps.lock().unwrap().push_back(Get);
+                ApplyOutcome::AlreadyApplied {
+                    current_balance: balance + 5,
+                    version,
+                }
+            } else {
+                client.store.steps.lock().unwrap().extend([Get, Cas]);
+                final_ids.push(1);
+                ApplyOutcome::Applied {
+                    new_balance: balance + 8,
+                    version: version + 1,
+                }
+            };
+            assert_eq!(
+                std::pin::pin!(client.apply(1, Op::Deposit(3))).poll(&mut cx),
+                Poll::Ready(Ok(retry))
+            );
+            let committed = ids.contains(&1);
+            client
+                .store
+                .assert_record(balance + if committed { 5 } else { 8 }, &final_ids)
+                .await;
+            assert_eq!(
+                client.store.requests(),
+                (reads + 2, cas_sent + if committed { 1 } else { 2 })
+            );
+        }
     });
 }
 

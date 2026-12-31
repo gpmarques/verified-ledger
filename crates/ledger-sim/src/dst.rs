@@ -1,3 +1,4 @@
+mod recovery;
 mod tcp;
 
 use crate::signed;
@@ -6,9 +7,9 @@ use ledger_core::{Op::*, RejectReason::*};
 use rand::{rngs::SmallRng, Rng, SeedableRng};
 use std::fmt::Write as _;
 use std::io::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tcp::{apply, snapshot, Node, SLOTS};
 use tokio::sync::Barrier;
@@ -24,6 +25,15 @@ impl Drop for Seed {
             eprintln!("Turmoil seed: {}", self.0);
         }
     }
+}
+
+fn simulation(rng: SmallRng) -> turmoil::Sim<'static> {
+    turmoil::Builder::new()
+        .simulation_duration(Duration::from_secs(2))
+        .min_message_latency(Duration::from_millis(1))
+        .max_message_latency(Duration::from_millis(4))
+        .enable_random_order()
+        .build_with_rng(Box::new(rng))
 }
 
 fn run(seed: u64) -> String {
@@ -43,12 +53,7 @@ fn run(seed: u64) -> String {
         ],
     ));
     let winner = rng.gen_range(0..=1);
-    let mut sim = turmoil::Builder::new()
-        .simulation_duration(Duration::from_secs(2))
-        .min_message_latency(Duration::from_millis(1))
-        .max_message_latency(Duration::from_millis(4))
-        .enable_random_order()
-        .build_with_rng(Box::new(rng));
+    let mut sim = simulation(rng);
     sim.host("store", {
         let node = node.clone();
         move || node.clone().serve()
@@ -148,6 +153,14 @@ fn run(seed: u64) -> String {
         assert_eq!(actual, expected, "missing witness for op {id}: {events:?}");
     }
 
+    drop(events);
+    drop(end);
+    trace(&node)
+}
+
+fn trace(node: &Node) -> String {
+    let end = node.record.lock().unwrap();
+    let events = node.trace.lock().unwrap();
     let mut trace = format!("init {INITIAL}");
     for op in node.ops {
         write!(trace, " {}", signed(op)).unwrap();
@@ -176,34 +189,48 @@ fn monitor(binary: &Path, trace: &str) -> Output {
     child.wait_with_output().unwrap()
 }
 
+fn monitor_binary() -> &'static Path {
+    static BINARY: OnceLock<PathBuf> = OnceLock::new();
+    BINARY.get_or_init(|| {
+        if let Some(binary) = std::env::var_os("LEDGER_MONITOR_BIN") {
+            return PathBuf::from(binary)
+                .canonicalize()
+                .expect("LEDGER_MONITOR_BIN must point to a ledger-monitor executable");
+        }
+        let veil = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../verification/veil");
+        let build = Command::new("lake")
+            .args(["build", "ledger-monitor"])
+            .current_dir(&veil)
+            .output()
+            .expect("run Lake (see VERIFICATION.md for the required tools)");
+        assert!(
+            build.status.success(),
+            "lake build failed:\n{}\n{}",
+            String::from_utf8_lossy(&build.stdout),
+            String::from_utf8_lossy(&build.stderr)
+        );
+        veil.join(".lake/build/bin/ledger-monitor")
+    })
+}
+
+fn assert_legal(trace: &str) {
+    let output = monitor(monitor_binary(), trace);
+    assert!(
+        output.status.success() && output.stdout == b"LEGAL\n",
+        "{}\n{trace}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[test]
 fn seeded_tcp_traces_pass_veil_monitor() {
-    let veil = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../verification/veil");
-    let build = Command::new("lake")
-        .args(["build", "ledger-monitor"])
-        .current_dir(&veil)
-        .output()
-        .expect("run Lake (see VERIFICATION.md for the required tools)");
-    assert!(
-        build.status.success(),
-        "lake build failed:\n{}\n{}",
-        String::from_utf8_lossy(&build.stdout),
-        String::from_utf8_lossy(&build.stderr)
-    );
-    let binary = veil.join(".lake/build/bin/ledger-monitor");
-
     for seed in 0..SEEDS {
         let _seed = Seed(seed);
         let trace = run(seed);
         if seed == 0 {
             assert_eq!(run(seed), trace, "same seed did not reproduce the trace");
         }
-        let output = monitor(&binary, &trace);
-        assert!(
-            output.status.success() && output.stdout == b"LEGAL\n",
-            "{}\n{trace}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        assert_legal(&trace);
     }
 
     let start = "init 12 3 3 0 0 0 0 0 0 0\nread 0 0 12 0\ncommit 0 0 15 1 0\n";
@@ -217,7 +244,7 @@ fn seeded_tcp_traces_pass_veil_monitor() {
             "disabled action",
         ),
     ] {
-        let output = monitor(&binary, &format!("{start}{tail}"));
+        let output = monitor(monitor_binary(), &format!("{start}{tail}"));
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(1), "{stderr}");
         assert!(
