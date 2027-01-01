@@ -2,7 +2,7 @@
 
 This table records evidence, not plans. A blank mark (`—`) means no evidence yet. When a check passes, record the named theorem or test and its exact bounds or limits, not just the tool name.
 
-The `Assumptions` column maps each row to the assumptions in [SPEC.md](SPEC.md): `A1`–`A3` and store semantics `S1`–`S2`.
+The `Assumptions` column maps each row to the assumptions in [SPEC.md](SPEC.md): `A1`–`A3` and store semantics `S1`–`S2`. The [Ephyra results](#ephyra-evidence) add generated test evidence for P1–P5 and planner no-panic.
 
 | Requirement | Assumptions | Unit/Prop Tests | Veil BFS | cvc5 Invariant | Aeneas/Lean | Turmoil DST + Monitor | Shuttle | Status |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -120,12 +120,63 @@ cargo test -p ledger-client --features shuttle --locked --lib shuttle_test::shar
 cargo clippy --workspace --all-targets --locked --all-features -- -D warnings
 ```
 
+## Ephyra evidence
+
+[Datadog Ephyra](https://github.com/datadog-labs/ephyra) 0.0.2 checks three properties in [`ledger-ephyra`](crates/ledger-ephyra/tests/properties). An oracle is a separate model that predicts the expected result. These tests use a ledger oracle with wider integers to detect overflow. Ephyra checks each generator's support predicate, which defines valid inputs. It also checks the shrinkers that remove events from a failing trace and the mutations that change nearby inputs.
+
+| Property | Scope per generated case |
+| --- | --- |
+| `planner_matches_reference` (P1–P3, no panic) | Up to 32 deposits, withdrawals, and retries over eight IDs. The generator samples zero amounts and full-width values, including `u64::MAX - 1` and `u64::MAX` for balance and version. The test compares each decision and record. |
+| `faults_and_cancellation_match_reference` (P1–P5) | Up to 32 scheduled calls over eight IDs. Each call has one to five attempts plus fault-free follow-up calls on the same client. |
+| `overlapping_clients_match_reference` (P1–P3) | Up to 32 waves of three clients on one `InMemoryStore`. Each client has one to three attempts per call. Reads overlap before any client sends its CAS. The test checks each conflict against the store version just before that CAS. The oracle checks outcomes against read snapshots and replays the ordered commits. |
+
+Each fault schedule draws a clean reply, conflict, read timeout, CAS timeout before or after commit, or late CAS. The test drops futures before polling, during `get`, before the CAS send, and before or after commit. A cut applies only if the call reaches it. The test compares the exact record and request counts before and after the drop. The schedule chooses whether to retry the same ID or run an unrelated write first. A retained CAS can commit later or lose to a newer version.
+
+Run from the repository root. If the CLI is not installed, run `cargo install ephyra-cli --version 0.0.2 --locked`. Use `cargo install --list` to confirm the version.
+
+```sh
+export PATH="$HOME/.elan/bin:$HOME/.cargo/bin:$PWD/.tools/bin:$PATH"
+ephyra check
+```
+
+All three generators passed with 100,000 inputs each and zero discards.
+
+Use the pinned Rust nightly to measure branch coverage. The commands create fresh profiles, so you do not need artifacts from earlier runs. The client unit tests cover the zero-attempt configuration that the generated schedules do not use.
+
+```sh
+rustup component add --toolchain nightly-2026-11-25 llvm-tools
+run=$(mktemp -d)
+export CARGO_TARGET_DIR="$run/target"
+export RUSTUP_TOOLCHAIN=nightly-2026-11-25
+export RUSTFLAGS='-C instrument-coverage -Z coverage-options=branch'
+export LLVM_PROFILE_FILE="$run/%m_%p.profraw"
+EPHYRA_SEED=701 EPHYRA_COVERAGE_FILTER=ledger_client \
+  ephyra test --dir "$run/ephyra" -p ledger-ephyra --locked --features coverage
+LLVM_PROFILE_FILE="$run/client.profraw" cargo test -p ledger-client --locked --lib
+
+llvm="$(rustc --print target-libdir)/../bin"
+properties=$(find "$CARGO_TARGET_DIR" -type f -perm -100 -name 'properties-*')
+client=$(find "$CARGO_TARGET_DIR" -type f -perm -100 -name 'ledger_client-*')
+"$llvm/llvm-profdata" merge -sparse "$run/ephyra/profraw/"*.profraw "$run/client.profraw" \
+  -o "$run/combined.profdata"
+"$llvm/llvm-cov" report "$properties" -object "$client" -instr-profile "$run/combined.profdata" \
+  crates/ledger-core/src/lib.rs crates/ledger-client/src/lib.rs
+```
+
+All three properties passed 256 cases each with zero discards. All seven client unit tests passed. Together these runs covered 100% of the measured lines, functions, and branch outcomes:
+
+| Production file | Lines | Functions | Branch outcomes |
+| --- | --- | --- | --- |
+| `ledger-core/src/lib.rs` | 38/38 | 3/3 | 8/8 |
+| `ledger-client/src/lib.rs` | 57/57 | 9/9 | 4/4 |
+
 ## What is not covered?
 
 - The refinement covers the pure planner. It does not prove that the Rust driver implements Veil's retry, timeout, or compare-and-set behavior. P4 and P5 have test evidence, not end-to-end proofs.
-- Turmoil uses fixed network layouts and scripted RPC faults. It does not cover arbitrary packet loss, crashes, external stores, or all schedules. Manual polling and simulation cover the listed cuts, not all drop times or delays.
+- Ephyra samples bounded traces. Its shared-store scheduler polls one wave at a time. Its fault fixture tests specific cut points and late-write release points, not every timing or store implementation. Full coverage of measured lines and branch outcomes does not prove that all combinations work.
+- Turmoil uses fixed network layouts and scripted RPC faults. It does not cover arbitrary packet loss, crashes, external stores, or all schedules.
 - Veil omits retry budgets, read timeouts, and cancellation. The monitor checks recorded model actions, not every TCP event or later client activity.
-- Shuttle samples schedules of an in-memory store. It does not test sockets. Neither Shuttle nor Turmoil reaches version overflow. The planner tests exercise that case.
+- Shuttle samples schedules of an in-memory store. It does not test sockets. Only the planner tests seed versions near overflow.
 - The mutation script checks five specific changes. It does not measure how many other faults the tests can catch.
 - The planner proof does not model allocation failures, vector capacity in bytes, or resource exhaustion. Veil does not distinguish the Rust rejection reasons.
 
@@ -138,4 +189,5 @@ The TCB is what we rely on for the results to mean what we claim. As we add tool
 - For induction, `veil.smt.trust` is `false`. Lean reconstructs the cvc5 proofs and checks them in its kernel. Veil also proves that actions preserve fields they do not change. The 56 generated theorems depend only on Lean's standard `propext`, `Classical.choice`, and `Quot.sound`. The result still depends on the model expressing the intended store and client rules.
 - The core proofs rely on the accuracy of Charon's Rust extraction, Aeneas's Lean translation, and Aeneas's Rust standard library models. The pins are Charon `bea3fcc27f625ee05ffe2a1acd1d761e8d2f32b9` with Rust `nightly-2026-11-25`, and Aeneas `e70d34ee2348bcac07f69e6ae5b0c874781d2965` with Lean `v4.36.0`.
 - The simulation relies on Turmoil `0.6.6`, the test TCP store, and the trace recorder. The monitor relies on Veil's executable definitions, Lean's compiler, and the parser that maps trace lines to action labels. Shuttle `0.9.12` explores schedules through the instrumented lock and thread operations.
+- Ephyra 0.0.2 relies on the Rust and LLVM coverage maps, the generators, the ledger oracle, and the poll scheduler. The fault fixture models the store rules. It does not test an external store.
 - All results depend on the scope of the check. The store rules in the specification are assumptions until there is evidence that a store meets them.

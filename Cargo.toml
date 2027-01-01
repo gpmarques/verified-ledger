@@ -1,5 +1,10 @@
 [workspace]
-members = ["crates/ledger-core", "crates/ledger-client", "crates/ledger-sim"]
+members = [
+    "crates/ledger-core",
+    "crates/ledger-client",
+    "crates/ledger-ephyra",
+    "crates/ledger-sim",
+]
 resolver = "2"
 
 [workspace.package]

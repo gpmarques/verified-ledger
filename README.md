@@ -23,7 +23,7 @@ Each layer answers a question the previous layer cannot. The layers build on one
 4. **Aeneas/Lean direct and refinement proofs.** Prove with Aeneas and Lean that the Rust core cannot panic and that it follows the Veil model's transitions. This connects the executable code to the model.
 5. **Turmoil DST + Lean runtime monitoring + Shuttle.** Run the async client under simulated conflicts and lost replies, with a monitor checking runtime observations. Then use Shuttle to test thread interleavings and cancellation. These layers cover retries, failures, and concurrency that the core proof cannot see.
 6. **Non-vacuity / witness rules / mutation testing.** Show that properties allow real behavior and are not vacuously true. Break rules on purpose and confirm the checks fail. This guards against checks that pass for the wrong reason.
-7. **Async cancellation, liveness & feedback loops.** Treat cancellation and liveness as first-class properties. Feed findings from every layer back into the spec, model, code, and tracker so gaps close and evidence stays current.
+7. **Ephyra property-based testing (complete).** Generate planner traces, store faults, cancellations, and overlapping client calls. Compare each result with an independent ledger model. Use coverage to find paths the generators miss. See the [run commands and results](VERIFICATION.md#ephyra-evidence).
 
 ## Build and Verify
 
@@ -33,4 +33,5 @@ Each layer answers a question the previous layer cannot. The layers build on one
 4. Use cvc5 to prove safety rules for the model.
 5. Use Aeneas and Lean to prove that the Rust planner follows the model and does not panic.
 6. Build the async client. Use Turmoil and a monitor to test retries and failures.
-7. Use Shuttle to test thread order and cancellation. Break rules on purpose to find gaps in the checks.
+7. Use Shuttle to test thread order. Break rules on purpose to find gaps in the checks.
+8. Run [Ephyra](VERIFICATION.md#ephyra-evidence) to test generated operations, retries, and cancellation.

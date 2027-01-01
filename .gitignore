@@ -1,5 +1,7 @@
 /target/
 /.tools/
+.ephyra/
+default_*.profraw
 .lake/
 .DS_Store
 *.swp

@@ -2,8 +2,14 @@ mod recovery;
 mod tcp;
 
 use crate::signed;
-use ledger_client::{ApplyOutcome::*, ClientError::RetriesExhausted};
-use ledger_core::{Op::*, RejectReason::*};
+use ledger_client::{
+    ApplyOutcome::{AlreadyApplied, Applied, Rejected},
+    ClientError::RetriesExhausted,
+};
+use ledger_core::{
+    Op::{Deposit, Withdraw},
+    RejectReason::{InsufficientFunds, InvalidAmount, Overflow},
+};
 use rand::{rngs::SmallRng, Rng, SeedableRng};
 use std::fmt::Write as _;
 use std::io::Write as _;
